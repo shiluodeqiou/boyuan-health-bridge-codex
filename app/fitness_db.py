@@ -610,6 +610,52 @@ def _as_date(value: Any) -> date | None:
     return parsed.astimezone(CN_TZ).date() if parsed else None
 
 
+SEGMENTAL_DAILY_QUERY = """
+WITH daily_segmental_values AS (
+    SELECT DISTINCT ON (b.measured_date, kv.key)
+        b.measured_date,
+        b.measured_at,
+        kv.key,
+        kv.value
+    FROM fitness_body_measurements AS b
+    CROSS JOIN LATERAL jsonb_each(
+        COALESCE(b.segmental_metrics, '{}'::jsonb)
+    ) AS kv(key, value)
+    WHERE b.source = 'xiaomi'
+      AND b.measured_date >= %s
+      AND kv.value <> 'null'::jsonb
+      AND kv.value <> '""'::jsonb
+    ORDER BY
+        b.measured_date,
+        kv.key,
+        b.measured_at DESC,
+        b.updated_at DESC,
+        b.source_record_id DESC
+),
+daily_segmental AS (
+    SELECT
+        measured_date,
+        max(measured_at) AS measured_at,
+        jsonb_object_agg(key, value) AS segmental_metrics
+    FROM daily_segmental_values
+    GROUP BY measured_date
+),
+body_days AS (
+    SELECT DISTINCT measured_date
+    FROM fitness_body_measurements
+    WHERE source = 'xiaomi'
+      AND measured_date >= %s
+)
+SELECT
+    d.measured_date,
+    s.measured_at,
+    COALESCE(s.segmental_metrics, '{}'::jsonb) AS segmental_metrics
+FROM body_days AS d
+LEFT JOIN daily_segmental AS s USING (measured_date)
+ORDER BY d.measured_date
+"""
+
+
 class FitnessDatabase:
     """Persistent PostgreSQL store for normalized fitness data and original payloads."""
 
@@ -1708,7 +1754,7 @@ class FitnessDatabase:
         parts: list[str],
         smoothing_window: int,
     ) -> dict[str, Any]:
-        """Build per-part trends from daily-last body-composition records."""
+        """Build per-part trends from daily latest non-null segmental values."""
         labels = {
             "trunk": "躯干",
             "left_upper_limb": "左上肢",
@@ -1771,7 +1817,7 @@ class FitnessDatabase:
         parts: list[str] | None = None,
         smoothing_window: int = 7,
     ) -> dict[str, Any]:
-        """Return daily-last segmental fat or muscle trends without raw source JSON."""
+        """Return daily latest non-null segmental fat or muscle trends."""
         if not 1 <= days <= 3650:
             raise ValueError("days 必须在 1 到 3650 之间")
         if metric not in {"fat_mass", "muscle_mass"}:
@@ -1795,16 +1841,8 @@ class FitnessDatabase:
         async with self._connect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """SELECT measured_date, measured_at, segmental_metrics
-                       FROM (
-                           SELECT DISTINCT ON (measured_date)
-                               measured_date, measured_at, segmental_metrics
-                           FROM fitness_body_measurements
-                           WHERE source='xiaomi' AND measured_date >= %s
-                           ORDER BY measured_date, measured_at DESC
-                       ) daily
-                       ORDER BY measured_date""",
-                    (since_date,),
+                    SEGMENTAL_DAILY_QUERY,
+                    (since_date, since_date),
                 )
                 raw_rows = await cur.fetchall()
                 rows = [
@@ -1829,7 +1867,7 @@ class FitnessDatabase:
             "until_date": until_date.isoformat(),
             "metric": metric,
             "unit": "kg",
-            "aggregation": "daily_last",
+            "aggregation": "daily_last_non_null_per_field",
             "smoothing_window": smoothing_window,
             "measurement_days": len(rows),
             "segmental_measurement_days": sum(
@@ -1837,7 +1875,7 @@ class FitnessDatabase:
             ),
             "parts": series,
             "notes": [
-                "每个自然日只取当天最后一次体脂秤测量。",
+                "每个自然日按分段字段分别取最后一次非空测量；后续空白称重不会覆盖已有分段数据。",
                 "移动平均按最近 N 次有效测量计算，不会把缺失日期补成 0。",
                 "小米提供的是左右下肢整体数据，不代表独立大腿脂肪量。",
             ],
