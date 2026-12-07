@@ -10,6 +10,7 @@ import pytest
 from app.fitness_db import (
     SCHEMA_MIGRATIONS,
     SCHEMA_SQL,
+    SEGMENTAL_DAILY_QUERY,
     FitnessDatabase,
     _as_date,
     _as_datetime,
@@ -432,3 +433,20 @@ async def test_batched_sync_writes_are_idempotent() -> None:
             assert await run_counts.fetchall() == [("lianlian", 0), ("xiaomi", 0)]
     finally:
         await database.close()
+
+
+def test_segmental_daily_query_uses_latest_non_null_value_per_field() -> None:
+    assert "DISTINCT ON (b.measured_date, kv.key)" in SEGMENTAL_DAILY_QUERY
+    assert "CROSS JOIN LATERAL jsonb_each" in SEGMENTAL_DAILY_QUERY
+    assert "kv.value <> 'null'::jsonb" in SEGMENTAL_DAILY_QUERY
+    assert "jsonb_object_agg(key, value)" in SEGMENTAL_DAILY_QUERY
+    assert "ORDER BY" in SEGMENTAL_DAILY_QUERY
+    assert "b.updated_at DESC" in SEGMENTAL_DAILY_QUERY
+    assert "b.source_record_id DESC" in SEGMENTAL_DAILY_QUERY
+
+
+def test_segmental_daily_query_preserves_body_days_without_segmental_values() -> None:
+    assert "body_days AS (" in SEGMENTAL_DAILY_QUERY
+    assert "LEFT JOIN daily_segmental AS s USING (measured_date)" in SEGMENTAL_DAILY_QUERY
+    assert "COALESCE(s.segmental_metrics, '{}'::jsonb)" in SEGMENTAL_DAILY_QUERY
+
