@@ -103,7 +103,7 @@ async def get_health_history(
 
 @mcp.tool(
     title="读取体脂秤身体成分",
-    description="读取当前登录小米账号本人最近指定天数的原始体重与体脂秤身体成分记录，包括体脂率、脂肪量、肌肉量、骨骼肌量、骨量、蛋白质、水分、内脏脂肪、基础代谢、四肢及躯干分段脂肪/肌肉量和设备实际提供的其他原始字段。days 为 1 到 3650；按设备 sid 与测量时间去重，并返回分页完整性标记；不会将缺失字段补成 0。",
+    description="读取当前登录小米账号本人最近指定天数的原始体重与体脂秤身体成分记录，包括体脂率、脂肪量、肌肉量、骨骼肌量、骨量、蛋白质、水分、内脏脂肪、基础代谢、四肢及躯干分段脂肪/肌肉量和设备实际提供的其他原始字段。days 为 1 到 3650；按北京时间每天仅取最后一次蓝牙体脂秤实测，排除手填记录，返回分页完整性标记；不会将缺失字段补成 0。",
     annotations=READ_ONLY,
 )
 async def get_body_composition_history(
@@ -139,7 +139,7 @@ async def get_sport_detail(
 
 @mcp.tool(
     title="同步小米数据到个人健身数据库",
-    description="将本人最近 1–30 天的小米体脂秤身体成分、逐次运动记录，以及心率、睡眠、步数、热量、血氧等日常指标写入 PostgreSQL 个人健身数据库。按来源 ID 和时间幂等去重；默认同步运动摘要，可选同步逐秒运动采样。需要先配置 DATABASE_URL。",
+    description="将本人最近 1–30 天的小米体脂秤身体成分、逐次运动记录，以及心率、睡眠、步数、热量、血氧等日常指标写入 PostgreSQL 个人健身数据库。体重按北京时间每日仅保留最后一次蓝牙体脂秤实测，排除手填记录；默认同步运动摘要，可选同步逐秒运动采样。需要先配置 DATABASE_URL。",
     annotations=WRITE_IDEMPOTENT,
 )
 async def sync_personal_fitness_data(
@@ -156,7 +156,7 @@ async def sync_personal_fitness_data(
 
 @mcp.tool(
     title="同步统一个人健身数据库",
-    description="一次同步当前登录小米账号本人的体脂秤身体成分、日常健康指标和运动摘要，并通过练练健身官方分页 API 同步力量训练记录、动作和每组数据。默认回看最近 30 天，幂等更新 Neon，不修改两个上游 App。只有两边读取完整且无错误才返回 success。",
+    description="一次同步当前登录小米账号本人的体脂秤身体成分、日常健康指标和运动摘要，并通过练练健身官方分页 API 同步力量训练记录、动作和每组数据。体重按北京时间每日仅保留最后一次蓝牙体脂秤实测，排除手填记录。默认回看最近 30 天，幂等更新 Neon，不修改两个上游 App。只有两边读取完整且无错误才返回 success。",
     annotations=WRITE_IDEMPOTENT,
 )
 async def sync_unified_fitness_database(

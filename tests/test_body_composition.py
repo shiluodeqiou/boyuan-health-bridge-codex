@@ -63,7 +63,7 @@ def _row(
 
 async def test_reads_raw_body_composition_fields_and_units() -> None:
     client = FakeClient([
-        {"code": 0, "result": {"data_list": [_row("scale-row-1")], "has_more": False}}
+        {"code": 0, "result": {"data_list": [_row("blt.scale-row-1")], "has_more": False}}
     ])
 
     result = await get_body_composition_history(client, "2026-11-21", days=1)
@@ -103,7 +103,7 @@ async def test_paginates_deduplicates_and_skips_deleted_scale_rows() -> None:
         {
             "code": 0,
             "result": {
-                "data_list": [_row("scale-row-1"), _row("deleted", deleted=True)],
+                "data_list": [_row("blt.scale-row-1"), _row("blt.deleted", deleted=True)],
                 "has_more": True,
                 "next_key": "cursor-1",
             },
@@ -111,7 +111,7 @@ async def test_paginates_deduplicates_and_skips_deleted_scale_rows() -> None:
         {
             "code": 0,
             "result": {
-                "data_list": [_row("scale-row-1"), _row("scale-row-2", body_fat_rate=20.9)],
+                "data_list": [_row("blt.scale-row-1"), _row("blt.scale-row-2", body_fat_rate=20.9)],
                 "has_more": False,
             },
         },
@@ -119,8 +119,9 @@ async def test_paginates_deduplicates_and_skips_deleted_scale_rows() -> None:
 
     result = await get_body_composition_history(client, "2026-11-21", days=1)
 
-    assert result["count"] == 2
-    assert {row["body_fat_rate"] for row in result["data"]} == {21.3, 20.9}
+    assert result["count"] == 1
+    assert result["data"][0]["body_fat_rate"] == 20.9
+    assert result["fetched_count"] == 3
     assert len(client.calls) == 2
     assert client.calls[1][2]["next_key"] == "cursor-1"
     assert client.calls[1][2]["startTime"] == client.calls[0][2]["startTime"]
@@ -129,8 +130,8 @@ async def test_paginates_deduplicates_and_skips_deleted_scale_rows() -> None:
 
 
 async def test_same_device_sid_keeps_distinct_daily_measurements() -> None:
-    first = _row("same-device")
-    second = _row("same-device", body_fat_rate=20.7)
+    first = _row("blt.same-device")
+    second = _row("blt.same-device", body_fat_rate=20.7)
     second_time = MEASURED_AT - 86_400
     second["time"] = second_time
     second_value = json.loads(second["value"])
@@ -149,7 +150,7 @@ async def test_same_device_sid_keeps_distinct_daily_measurements() -> None:
 
 async def test_preserves_missing_composition_as_unavailable_not_zero() -> None:
     row = {
-        "sid": "weight-only",
+        "sid": "blt.weight-only",
         "time": MEASURED_AT,
         "zone_offset": 28800,
         "value": json.dumps({"weight": 74.85, "bmi": 24.4}),
@@ -163,3 +164,37 @@ async def test_preserves_missing_composition_as_unavailable_not_zero() -> None:
     assert result["composition_available"] is False
     assert "body_fat_rate" not in result["data"][0]
     assert "muscle_mass" not in result["data"][0]
+
+
+async def test_last_scale_wins_even_with_later_manual_composition_or_earlier_full_reading() -> None:
+    early = _row("blt.scale")
+    manual = {**_row("xiaomiwear_app_manually"), "time": MEASURED_AT + 300}
+    final = {
+        "sid": "blt.other", "time": MEASURED_AT + 60,
+        "value": json.dumps({"weight": 70.5}),
+    }
+    client = FakeClient([{"code": 0, "result": {
+        "data_list": [manual, final, early], "has_more": False,
+    }}])
+    result = await get_body_composition_history(client, DAY.isoformat(), days=1)
+    assert result["count"] == 1
+    assert result["data"][0]["weight"] == 70.5
+    assert result["available_fields"] == ["weight"]
+    assert result["records_with_composition"] == 0
+
+
+async def test_no_scale_no_measurement() -> None:
+    rows = [_row("xiaomiwear_app_manually"), _row(""), _row("unknown")]
+    client = FakeClient([{"code": 0, "result": {"data_list": rows, "has_more": False}}])
+    result = await get_body_composition_history(client, DAY.isoformat(), days=1)
+    assert result["data"] == []
+    assert result["history_complete"] is True
+
+
+async def test_daily_boundary_is_beijing_even_with_utc_offset() -> None:
+    midnight = int(datetime(2026, 11, 21, tzinfo=TZ).timestamp())
+    rows = [{**_row("blt.device"), "time": t, "zone_offset": 0}
+            for t in [midnight - 1, midnight, midnight + 10]]
+    client = FakeClient([{"code": 0, "result": {"data_list": rows, "has_more": False}}])
+    result = await get_body_composition_history(client, DAY.isoformat(), days=2)
+    assert [r["time"] for r in result["data"]] == [midnight + 10, midnight - 1]

@@ -3,11 +3,13 @@ from __future__ import annotations
 import asyncio
 import inspect
 import os
+from contextlib import asynccontextmanager
 from datetime import UTC, date, datetime
 
 import pytest
 
 from app.fitness_db import (
+    DAILY_SCALE_SQL,
     SCHEMA_MIGRATIONS,
     SCHEMA_SQL,
     SEGMENTAL_DAILY_QUERY,
@@ -296,7 +298,7 @@ async def test_schema_initialization_is_safe_across_database_instances() -> None
             cursor = await conn.execute(
                 "SELECT version FROM fitness_schema_migrations ORDER BY version"
             )
-            assert [row[0] for row in await cursor.fetchall()] == [1]
+            assert [row[0] for row in await cursor.fetchall()] == [1, 3]
     finally:
         await asyncio.gather(first.close(), second.close())
 
@@ -310,7 +312,7 @@ async def test_batched_sync_writes_are_idempotent() -> None:
         "days": 1,
         "body_composition": {
             "data": [{
-                "record_id": "body-test-1",
+                "record_id": "blt.body-test-1",
                 "measured_at": "2026-11-21T08:00:00+08:00",
                 "weight": 75.0,
                 "bmi": 24.9,
@@ -407,7 +409,7 @@ async def test_batched_sync_writes_are_idempotent() -> None:
             migration = await conn.execute(
                 "SELECT version FROM fitness_schema_migrations ORDER BY version"
             )
-            assert [row[0] for row in await migration.fetchall()] == [1]
+            assert [row[0] for row in await migration.fetchall()] == [1, 3]
             counts = await conn.execute(
                 """SELECT
                      (SELECT count(*) FROM fitness_body_measurements WHERE source='xiaomi'),
@@ -421,7 +423,7 @@ async def test_batched_sync_writes_are_idempotent() -> None:
             assert await counts.fetchone() == (1, 1, 1, 1, 1, 1, 1)
             updated_weight = await conn.execute(
                 """SELECT weight_kg FROM fitness_body_measurements
-                   WHERE source='xiaomi' AND source_record_id='body-test-1'"""
+                   WHERE source='xiaomi' AND source_record_id='blt.body-test-1'"""
             )
             assert (await updated_weight.fetchone())[0] == pytest.approx(74.8)
             run_counts = await conn.execute(
@@ -435,18 +437,73 @@ async def test_batched_sync_writes_are_idempotent() -> None:
         await database.close()
 
 
-def test_segmental_daily_query_uses_latest_non_null_value_per_field() -> None:
-    assert "DISTINCT ON (b.measured_date, kv.key)" in SEGMENTAL_DAILY_QUERY
-    assert "CROSS JOIN LATERAL jsonb_each" in SEGMENTAL_DAILY_QUERY
-    assert "kv.value <> 'null'::jsonb" in SEGMENTAL_DAILY_QUERY
-    assert "jsonb_object_agg(key, value)" in SEGMENTAL_DAILY_QUERY
-    assert "ORDER BY" in SEGMENTAL_DAILY_QUERY
-    assert "b.updated_at DESC" in SEGMENTAL_DAILY_QUERY
-    assert "b.source_record_id DESC" in SEGMENTAL_DAILY_QUERY
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="requires PostgreSQL integration database")
+async def test_migrate_only_last_scale_per_day_and_archive_every_displaced_row() -> None:
+    database = FitnessDatabase()
+    try:
+        await database.initialize()
+        async with database._connect() as conn, conn.transaction(force_rollback=True):
+            # Shadow the real table with a fresh v1 layout in a private test schema.
+            await conn.execute("CREATE SCHEMA scale_migration_test")
+            await conn.execute("SET LOCAL search_path TO scale_migration_test")
+            for statement in SCHEMA_SQL.split(";"):
+                if statement.strip():
+                    await conn.execute(statement)
+            await conn.execute(
+                """INSERT INTO fitness_body_measurements
+                   (source, source_record_id, measured_at, measured_date, weight_kg, raw_data)
+                   VALUES ('xiaomi','blt.one','2025-01-01 08:00+08','2025-01-01',72,'{}'),
+                          ('xiaomi','blt.two','2025-01-01 08:30+08','2025-01-01',71,'{}'),
+                          ('xiaomi','xiaomiwear_app_manually','2025-01-01 09:00+08','2025-01-01',73,'{}'),
+                          ('xiaomi','xiaomiwear_app_manually','2025-01-02 09:00+08','2025-01-02',74,'{}')"""
+            )
+            for statement in DAILY_SCALE_SQL.split(";"):
+                if statement.strip():
+                    await conn.execute(statement)
+            rows = await conn.execute("SELECT weight_kg FROM fitness_daily_overview")
+            assert await rows.fetchall() == [(71.0,)]
+            archive = await conn.execute("SELECT count(*) FROM fitness_body_archive_v3")
+            assert await archive.fetchone() == (3,)
+    finally:
+        await database.close()
 
 
-def test_segmental_daily_query_preserves_body_days_without_segmental_values() -> None:
-    assert "body_days AS (" in SEGMENTAL_DAILY_QUERY
-    assert "LEFT JOIN daily_segmental AS s USING (measured_date)" in SEGMENTAL_DAILY_QUERY
-    assert "COALESCE(s.segmental_metrics, '{}'::jsonb)" in SEGMENTAL_DAILY_QUERY
+@pytest.mark.asyncio
+@pytest.mark.skipif(not os.getenv("DATABASE_URL"), reason="requires PostgreSQL integration database")
+async def test_new_scale_replaces_entire_day_and_stale_replay_cannot_regress(monkeypatch) -> None:
+    database = FitnessDatabase()
+    early = {"record_id": "blt.one", "measured_at": "2025-02-11T07:00:00+08:00",
+             "weight": 75, "trunk_fat_mass": 9}
+    manual = {**early, "record_id": "xiaomiwear_app_manually",
+              "measured_at": "2025-02-11T10:00:00+08:00"}
+    later = {"record_id": "blt.two", "measured_at": "2025-02-11T09:00:00+08:00",
+             "weight": 74}
 
+    async def sync(rows):
+        return await database.store_xiaomi(
+            days=1, body_composition={"data": rows}, sport_records={"records": []},
+            health_metrics={},
+        )
+
+    try:
+        await database.initialize()
+        async with database._connect() as conn, conn.transaction(force_rollback=True):
+            @asynccontextmanager
+            async def test_connection():
+                yield conn
+
+            monkeypatch.setattr(database, "_connect", test_connection)
+            await sync([early, manual])
+            assert (await sync([manual, later, early]))["body_measurements_upserted"] == 1
+            assert (await sync([early]))["body_measurements_upserted"] == 0
+            assert (await sync([manual]))["body_measurements_upserted"] == 0
+            result = await conn.execute(SEGMENTAL_DAILY_QUERY, (date(2025, 2, 11),))
+            rows = await result.fetchall()
+            assert rows[0][0] == date(2025, 2, 11) and rows[0][2] == {}
+            result = await conn.execute(
+                "SELECT weight_kg, body_fat_rate FROM fitness_daily_overview WHERE day='2025-02-11'"
+            )
+            assert await result.fetchone() == (74.0, None)
+    finally:
+        await database.close()

@@ -72,7 +72,7 @@ class RawWeightClient:
             "result": {
                 "data_list": [
                     {
-                        "sid": "private-scale-row",
+                        "sid": "blt.private-scale-row",
                         "time": 1786579200,
                         "zone_offset": 28800,
                         "value": json.dumps({

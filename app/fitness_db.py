@@ -11,6 +11,8 @@ from typing import Any
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from app.body_composition import daily_scale_records
+
 CN_TZ = timezone(timedelta(hours=8))
 
 SCHEMA_SQL = """
@@ -456,7 +458,40 @@ GROUP BY 1, e.exercise_name;
 """
 
 
-SCHEMA_MIGRATIONS = ((1, SCHEMA_SQL),)
+# Version 2 was applied to the hosted daily view separately. Keep its version reserved.
+DAILY_SCALE_SQL = """
+LOCK TABLE fitness_body_measurements IN SHARE ROW EXCLUSIVE MODE;
+CREATE TABLE fitness_body_archive_v3 (LIKE fitness_body_measurements);
+UPDATE fitness_body_measurements
+SET measured_date = (measured_at AT TIME ZONE 'Asia/Shanghai')::date
+WHERE source = 'xiaomi'
+  AND measured_date <> (measured_at AT TIME ZONE 'Asia/Shanghai')::date;
+WITH winners AS (
+    SELECT DISTINCT ON (measured_date) source_record_id, measured_at
+    FROM fitness_body_measurements
+    WHERE source='xiaomi' AND source_record_id LIKE 'blt._%'
+      AND weight_kg > 0 AND weight_kg < 'Infinity'::float8
+    ORDER BY measured_date, measured_at DESC, source_record_id DESC
+), moved AS (
+    DELETE FROM fitness_body_measurements AS b
+    WHERE b.source='xiaomi' AND NOT EXISTS (
+        SELECT 1 FROM winners AS w
+        WHERE (w.source_record_id, w.measured_at) = (b.source_record_id, b.measured_at)
+    )
+    RETURNING b.*
+)
+INSERT INTO fitness_body_archive_v3 SELECT * FROM moved;
+ALTER TABLE fitness_body_measurements ADD CONSTRAINT xiaomi_scale_source
+    CHECK (source <> 'xiaomi' OR (
+        source_record_id LIKE 'blt._%' AND weight_kg IS NOT NULL
+        AND weight_kg > 0 AND weight_kg < 'Infinity'::float8
+        AND measured_date = (measured_at AT TIME ZONE 'Asia/Shanghai')::date
+    ));
+CREATE UNIQUE INDEX xiaomi_body_day ON fitness_body_measurements (measured_date)
+    WHERE source='xiaomi';
+"""
+
+SCHEMA_MIGRATIONS = ((1, SCHEMA_SQL), (3, DAILY_SCALE_SQL))
 
 
 def _database_url() -> str:
@@ -611,48 +646,10 @@ def _as_date(value: Any) -> date | None:
 
 
 SEGMENTAL_DAILY_QUERY = """
-WITH daily_segmental_values AS (
-    SELECT DISTINCT ON (b.measured_date, kv.key)
-        b.measured_date,
-        b.measured_at,
-        kv.key,
-        kv.value
-    FROM fitness_body_measurements AS b
-    CROSS JOIN LATERAL jsonb_each(
-        COALESCE(b.segmental_metrics, '{}'::jsonb)
-    ) AS kv(key, value)
-    WHERE b.source = 'xiaomi'
-      AND b.measured_date >= %s
-      AND kv.value <> 'null'::jsonb
-      AND kv.value <> '""'::jsonb
-    ORDER BY
-        b.measured_date,
-        kv.key,
-        b.measured_at DESC,
-        b.updated_at DESC,
-        b.source_record_id DESC
-),
-daily_segmental AS (
-    SELECT
-        measured_date,
-        max(measured_at) AS measured_at,
-        jsonb_object_agg(key, value) AS segmental_metrics
-    FROM daily_segmental_values
-    GROUP BY measured_date
-),
-body_days AS (
-    SELECT DISTINCT measured_date
-    FROM fitness_body_measurements
-    WHERE source = 'xiaomi'
-      AND measured_date >= %s
-)
-SELECT
-    d.measured_date,
-    s.measured_at,
-    COALESCE(s.segmental_metrics, '{}'::jsonb) AS segmental_metrics
-FROM body_days AS d
-LEFT JOIN daily_segmental AS s USING (measured_date)
-ORDER BY d.measured_date
+SELECT measured_date, measured_at, segmental_metrics
+FROM fitness_body_measurements
+WHERE source = 'xiaomi' AND measured_date >= %s
+ORDER BY measured_date
 """
 
 
@@ -740,7 +737,7 @@ class FitnessDatabase:
         await self.initialize()
         source = "xiaomi"
         resource = "personal_fitness"
-        body_rows = body_composition.get("data", [])
+        body_rows = daily_scale_records(body_composition.get("data", []), _record_time)
         workout_rows = sport_records.get("records", [])
         details = sport_details or {}
         detail_errors = sport_detail_errors or {}
@@ -766,7 +763,7 @@ class FitnessDatabase:
             measured_at = _record_time(row)
             if measured_at is None:
                 continue
-            record_id = _source_id(row, ("record_id", "id", "sid"))
+            record_id = _source_id(row, ("record_id", "sid"))
             segmental = {
                 key: value for key, value in row.items()
                 if key.startswith((
@@ -867,8 +864,9 @@ class FitnessDatabase:
                      visceral_fat_level, basal_metabolism_kcal, waist_hip_ratio,
                      moisture_rate_percent, protein_rate_percent, segmental_metrics, raw_data)
                     VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-                    ON CONFLICT (source, source_record_id, measured_at)
-                    DO UPDATE SET measured_date=EXCLUDED.measured_date,
+                    ON CONFLICT (measured_date) WHERE source='xiaomi'
+                    DO UPDATE SET measured_at=EXCLUDED.measured_at,
+                      source_record_id=EXCLUDED.source_record_id,
                       weight_kg=EXCLUDED.weight_kg, bmi=EXCLUDED.bmi,
                       body_fat_rate=EXCLUDED.body_fat_rate, fat_mass_kg=EXCLUDED.fat_mass_kg,
                       muscle_mass_kg=EXCLUDED.muscle_mass_kg,
@@ -885,8 +883,10 @@ class FitnessDatabase:
                       protein_rate_percent=EXCLUDED.protein_rate_percent,
                       segmental_metrics=EXCLUDED.segmental_metrics,
                       raw_data=EXCLUDED.raw_data, updated_at=now()
-                    WHERE (
-                      fitness_body_measurements.measured_date,
+                    WHERE (EXCLUDED.measured_at, EXCLUDED.source_record_id) >=
+                          (fitness_body_measurements.measured_at, fitness_body_measurements.source_record_id)
+                    AND (
+                      fitness_body_measurements.measured_at, fitness_body_measurements.source_record_id,
                       fitness_body_measurements.weight_kg, fitness_body_measurements.bmi,
                       fitness_body_measurements.body_fat_rate,
                       fitness_body_measurements.fat_mass_kg,
@@ -905,7 +905,7 @@ class FitnessDatabase:
                       fitness_body_measurements.segmental_metrics,
                       fitness_body_measurements.raw_data
                     ) IS DISTINCT FROM (
-                      EXCLUDED.measured_date, EXCLUDED.weight_kg, EXCLUDED.bmi,
+                      EXCLUDED.measured_at, EXCLUDED.source_record_id, EXCLUDED.weight_kg, EXCLUDED.bmi,
                       EXCLUDED.body_fat_rate, EXCLUDED.fat_mass_kg,
                       EXCLUDED.muscle_mass_kg, EXCLUDED.skeletal_muscle_mass_kg,
                       EXCLUDED.body_age, EXCLUDED.body_score, EXCLUDED.bone_mass_kg,
@@ -1389,17 +1389,10 @@ class FitnessDatabase:
         async with self._connect() as conn:
             async with conn.cursor() as cur:
                 await cur.execute(
-                    """WITH daily AS (
-                           SELECT DISTINCT ON (measured_date)
-                               measured_date, weight_kg, body_fat_rate,
-                               fat_mass_kg, muscle_mass_kg
-                           FROM fitness_body_measurements
-                           WHERE measured_date >= %s
-                           ORDER BY measured_date, measured_at DESC
-                       )
-                       SELECT measured_date, weight_kg, body_fat_rate,
+                    """SELECT measured_date, weight_kg, body_fat_rate,
                               fat_mass_kg, muscle_mass_kg
-                       FROM daily
+                       FROM fitness_body_measurements
+                       WHERE source='xiaomi' AND measured_date >= %s
                        ORDER BY measured_date""",
                     (since_date,),
                 )
@@ -1664,7 +1657,7 @@ class FitnessDatabase:
             "strength_progression": progression,
             "top_exercises": top_exercises,
             "notes": [
-                "体脂秤每日保留逐次测量；daily 视图展示当日最后一次测量。",
+                "按北京时间每天只保留最后一次蓝牙体脂秤实测，排除手填记录。",
                 "力量训练容量只累计明确以 kg 记录且有次数的组；体重训练或未知单位不臆算外部负重。",
                 "估算 1RM 使用 Epley 公式，仅用于趋势参考，不是实测最大重量。",
             ],
@@ -1842,7 +1835,7 @@ class FitnessDatabase:
             async with conn.cursor() as cur:
                 await cur.execute(
                     SEGMENTAL_DAILY_QUERY,
-                    (since_date, since_date),
+                    (since_date,),
                 )
                 raw_rows = await cur.fetchall()
                 rows = [
@@ -1875,7 +1868,7 @@ class FitnessDatabase:
             ),
             "parts": series,
             "notes": [
-                "每个自然日按分段字段分别取最后一次非空测量；后续空白称重不会覆盖已有分段数据。",
+                "分段指标取北京时间当日最后一次体脂秤实测，缺失字段不从其他测量补入。",
                 "移动平均按最近 N 次有效测量计算，不会把缺失日期补成 0。",
                 "小米提供的是左右下肢整体数据，不代表独立大腿脂肪量。",
             ],

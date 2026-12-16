@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import math
+from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
@@ -381,12 +383,37 @@ async def _fetch_weight_rows(
     return rows_out, fetched_count, pages_fetched, has_more
 
 
+def daily_scale_records(
+    rows: list[dict[str, Any]],
+    read_time: Callable[[dict[str, Any]], datetime | None],
+) -> list[dict[str, Any]]:
+    """Keep one whole Bluetooth scale reading per China day, newest first."""
+    latest: dict[date, tuple[datetime, str, dict[str, Any]]] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        # Manual entries can include fat %, and real scales can report only weight.
+        device = row.get("record_id") or row.get("sid")
+        if not isinstance(device, str) or not device.startswith("blt.") or len(device) <= 4:
+            continue
+        weight = _as_number(row.get("weight"))
+        if weight is None or not 0 < weight < math.inf:
+            continue
+        when = read_time(row)
+        if when is None:
+            continue
+        day = when.astimezone(XIAOMI_TIMEZONE).date()
+        if day not in latest or (when, device) > latest[day][:2]:
+            latest[day] = (when, device, row)
+    return [latest[day][2] for day in sorted(latest, reverse=True)]
+
+
 async def get_body_composition_history(
     client: Any,
     query_date: str | None = None,
     days: int = 30,
 ) -> dict[str, Any]:
-    """Read the owner's full raw weight/body-composition history."""
+    """Read the final scale measurement of each China calendar day."""
     start_day, end_day, start_time, end_time = _date_window(query_date, days)
 
     notes: list[str] = []
@@ -398,7 +425,9 @@ async def get_body_composition_history(
     for row in rows:
         _merge_records(records, row, "get_fitness_data_by_time", index)
 
-    records.sort(key=lambda item: item["time"], reverse=True)
+    records = daily_scale_records(
+        records, lambda row: datetime.fromtimestamp(row["time"], XIAOMI_TIMEZONE)
+    )
     available_fields = [
         field for field in FIELD_ALIASES
         if any(field in record for record in records)
@@ -415,6 +444,7 @@ async def get_body_composition_history(
         "start_date": start_day.isoformat(),
         "end_date": end_day.isoformat(),
         "days": days,
+        "selection": "latest_bluetooth_scale_per_day_Asia/Shanghai",
         "count": len(records),
         "fetched_count": fetched_count,
         "pages_fetched": pages_fetched,
