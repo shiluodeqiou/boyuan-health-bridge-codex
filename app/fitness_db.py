@@ -1860,7 +1860,7 @@ class FitnessDatabase:
             "until_date": until_date.isoformat(),
             "metric": metric,
             "unit": "kg",
-            "aggregation": "daily_last_non_null_per_field",
+            "aggregation": "latest_bluetooth_scale_per_day_Asia/Shanghai",
             "smoothing_window": smoothing_window,
             "measurement_days": len(rows),
             "segmental_measurement_days": sum(
