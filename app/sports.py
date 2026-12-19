@@ -131,7 +131,7 @@ def _fetch_sport_rows_sync_shape(payload: dict[str, Any]) -> list[dict[str, Any]
 
 
 async def _fetch_sport_rows(
-    client: Any, start_epoch_s: int, end_epoch_s: int
+    client: Any, start_epoch_s: int, end_epoch_s: int, *, audit: dict | None = None
 ) -> tuple[list[tuple[dict[str, Any], dict[str, Any]]], list[str]]:
     """Read all sport summaries in the inclusive window. The source endpoint excludes its start."""
     request: dict[str, Any] = {
@@ -143,10 +143,18 @@ async def _fetch_sport_rows(
     seen: set[str] = set()
     rows: list[tuple[dict[str, Any], dict[str, Any]]] = []
     notes: list[str] = []
+    if audit is not None:
+        audit.update(pagination_complete=False, pages_fetched=0)
     for page in range(MAX_PAGES):
         payload = await client._request("POST", SPORT_RECORDS_PATH, params=request)
         body = _unwrap_result(payload)
-        for row in _fetch_sport_rows_sync_shape(body):
+        if audit is not None:
+            audit["pages_fetched"] = page + 1
+        page_rows = _fetch_sport_rows_sync_shape(body)
+        raw = body.get("sport_records")
+        if not isinstance(raw, list) or len(raw) != len(page_rows):
+            notes.append("运动分页返回的记录列表缺失或格式异常。")
+        for row in page_rows:
             outer_time = _int(row.get("time"))
             if outer_time is None or not start_epoch_s <= outer_time <= end_epoch_s:
                 continue
@@ -157,7 +165,10 @@ async def _fetch_sport_rows(
                 rows.append((row, value))
             else:
                 notes.append("有一条运动记录的摘要内容无法解析，已跳过。")
-        if not body.get("has_more"):
+        more = body.get("has_more")
+        if more in (False, 0, "0", "false") or more is None:
+            if audit is not None:
+                audit["pagination_complete"] = True if more is not None else None
             break
         cursor = body.get("next_key")
         if not cursor or str(cursor) in seen:
@@ -231,9 +242,11 @@ async def get_sport_records(
     client: Any, query_date: str | None = None, days: int = 30
 ) -> dict[str, Any]:
     end_day, start_ts, end_ts = _date_window(query_date, days)
-    rows, notes = await _fetch_sport_rows(client, start_ts, end_ts)
+    audit = {}
+    rows, notes = await _fetch_sport_rows(client, start_ts, end_ts, audit=audit)
     records = [_normalize_workout(row, value) for row, value in rows]
     return {
+        **audit,
         "query_date": end_day.isoformat(),
         "days": days,
         "count": len(records),

@@ -14,6 +14,22 @@ from psycopg_pool import AsyncConnectionPool
 from app.body_composition import daily_scale_records
 
 CN_TZ = timezone(timedelta(hours=8))
+DAILY_METRICS = ("heart_rate", "sleep", "steps", "calories", "spo2", "intensity", "valid_stand")
+
+
+def daily_coverage(dates, today, days):
+    expected = {today - timedelta(days=i) for i in range(1, days)}
+    missing = {}
+    pending = []
+    for key in DAILY_METRICS:
+        present = set(dates.get(key, ()))
+        if today not in present:
+            pending.append(key)
+        if gaps := expected - present:
+            missing[key] = sorted(d.isoformat() for d in gaps)
+    return {"completed_days": days - 1, "missing_history": missing, "pending_today": pending}
+
+
 
 SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS fitness_sync_runs (
@@ -746,6 +762,7 @@ class FitnessDatabase:
             if body_composition.get("history_complete") is False
             or any(not isinstance(rows, list) for rows in health_metrics.values())
             or bool(sport_records.get("notes"))
+            or bool(sport_records.get("health_coverage", {}).get("missing_history"))
             or bool(detail_errors)
             else "success"
         )
@@ -1053,6 +1070,8 @@ class FitnessDatabase:
                             "workout_sessions": workout_written,
                             "health_metric_rows": metric_written,
                             "workout_samples": sample_written,
+                            "sport_audit": sport_records.get("audit"),
+                            "health_coverage": sport_records.get("health_coverage"),
                             "sport_record_notes": sport_records.get("notes", []),
                             "health_metric_errors": [
                                 key for key, rows in health_metrics.items()
@@ -1978,15 +1997,17 @@ class FitnessDatabase:
                 )
                 strength = await cur.fetchone()
                 await cur.execute(
-                    """SELECT metric, count(*) AS records
+                    """SELECT metric, count(*) AS records, array_agg(DISTINCT recorded_date)
                        FROM fitness_health_metrics
-                       WHERE source='xiaomi' AND recorded_date >= %s
+                       WHERE source='xiaomi' AND recorded_date BETWEEN %s AND %s
                        GROUP BY metric ORDER BY metric""",
-                    (since_date,),
+                    (since_date, until_date),
                 )
+                metric_rows = await cur.fetchall()
+                coverage = daily_coverage({r[0]: r[2] for r in metric_rows}, until_date, days)
                 health_metrics = [
                     {"metric": row[0], "records": row[1]}
-                    for row in await cur.fetchall()
+                    for row in metric_rows
                 ]
                 await cur.execute(
                     """SELECT count(*)
@@ -2033,6 +2054,7 @@ class FitnessDatabase:
                 ),
                 "completed_external_load_sets": strength[4] or 0,
             },
+            "health_coverage": coverage,
             "health_metrics": health_metrics,
             "workout_samples": {
                 "records": sample_count,

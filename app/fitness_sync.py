@@ -4,20 +4,11 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 
-from app.fitness_db import CN_TZ, FitnessDatabase
+from app.fitness_db import CN_TZ, FitnessDatabase, DAILY_METRICS, daily_coverage, _record_time
 from app.health import HealthBridge
 from app.lianlian import get_training_records_page, training_records_http_session
 
-HEALTH_METRICS = (
-    "heart_rate",
-    "sleep",
-    "steps",
-    "calories",
-    "spo2",
-    "intensity",
-    "valid_stand",
-    "blood_pressure",
-)
+HEALTH_METRICS = (*DAILY_METRICS, "blood_pressure")
 
 
 def _number(value: Any) -> float | None:
@@ -269,6 +260,47 @@ async def sync_lianlian_to_database(
     return result
 
 
+async def _check_sports(bridge, full, today, days):
+    def keys(batch):
+        rows = batch["records"]
+        values = [int(r["workout_time"]) for r in rows]
+        if (batch.get("notes") or batch.get("pagination_complete") is False
+                or batch.get("count") != len(values) or len(values) != len(set(values))):
+            raise ValueError("invalid sport batch")
+        return sorted(values)
+
+    audit = {"cross_check": "unverified", "retried": False}
+    if days > 1:
+        for attempt in range(2):
+            try:
+                if attempt:
+                    audit["retried"] = True
+                    full = await bridge.sport_records(query_date=today.isoformat(), days=days)
+                parts = []
+                width = min(7, days - 1)
+                for offset in range(0, days, width):
+                    batch = await bridge.sport_records(
+                        query_date=(today - timedelta(days=offset)).isoformat(),
+                        days=min(width, days - offset),
+                    )
+                    parts.extend(keys(batch))
+                audit["segment_count"] = len(parts)
+                if keys(full) == sorted(parts):
+                    audit["cross_check"] = "passed"
+                    break
+                audit["cross_check"] = "mismatch"
+            except Exception as exc:
+                audit["cross_check"] = type(exc).__name__
+        if audit["cross_check"] != "passed":
+            full.setdefault("notes", []).append("运动摘要分段核验未通过，请检查分段与整段记录。")
+    elif full.get("pagination_complete") is not True:
+        full.setdefault("notes", []).append("单日运动摘要分页未确认。")
+    audit.update(pagination_complete=full.get("pagination_complete"),
+                 pages_fetched=full.get("pages_fetched"), full_count=full.get("count"))
+    full["audit"] = audit
+    return full
+
+
 async def sync_xiaomi_to_database(
     bridge: Any,
     database: FitnessDatabase,
@@ -280,16 +312,17 @@ async def sync_xiaomi_to_database(
     if not 1 <= days <= 30:
         raise ValueError("小米运动和日常健康历史同步的 days 必须在 1 到 30 之间")
 
+    today = datetime.now(CN_TZ).date()
     body_composition, sport_records = await asyncio.gather(
         bridge.body_composition_history(days=days),
-        bridge.sport_records(days=days),
+        bridge.sport_records(query_date=today.isoformat(), days=days),
     )
 
     async def read_metric(metric: str) -> tuple[str, list[dict[str, Any]] | None]:
         try:
-            result = await bridge.history(None, metric, None, days)
+            result = await bridge.history(None, metric, today.isoformat(), days)
             rows = result.get("data", [])
-            return metric, rows if isinstance(rows, list) else []
+            return metric, rows if isinstance(rows, list) else None
         except Exception:
             return metric, None
 
@@ -297,6 +330,28 @@ async def sync_xiaomi_to_database(
         *(read_metric(metric) for metric in HEALTH_METRICS)
     )
     health_metrics = dict(metric_results)
+    sport_records = await _check_sports(bridge, sport_records, today, days)
+
+    def by_day(rows):
+        return {stamp.astimezone(CN_TZ).date(): row for row in rows or []
+                if isinstance(row, dict) and (stamp := _record_time(row)) is not None}
+
+    def coverage():
+        return daily_coverage({k: by_day(v) for k, v in health_metrics.items()}, today, days)
+
+    gaps = coverage()["missing_history"]
+    for metric in DAILY_METRICS:
+        rows = health_metrics[metric]
+        if rows is None or metric in gaps:
+            _, retry = await read_metric(metric)
+            if retry is not None:
+                if rows is None:
+                    health_metrics[metric] = retry
+                else:
+                    existing = by_day(rows)
+                    rows.extend(row for day, row in by_day(retry).items() if day not in existing)
+    health_check = coverage()
+    sport_records["health_coverage"] = health_check
 
     details: dict[str, dict[str, Any]] = {}
     detail_errors: dict[str, str] = {}
@@ -336,6 +391,8 @@ async def sync_xiaomi_to_database(
     result.update({
         "body_history_complete": body_composition.get("history_complete"),
         "body_history_pages": body_composition.get("pages_fetched"),
+        "sport_audit": sport_records["audit"],
+        "health_coverage": health_check,
         "sport_record_count": sport_records.get("count", 0),
         "sport_record_notes": sport_records.get("notes", []),
         "health_metrics_read": {
@@ -352,6 +409,7 @@ async def sync_xiaomi_to_database(
         "success"
         if body_composition.get("history_complete") is not False
         and not sport_records.get("notes")
+        and not health_check["missing_history"]
         and not result["health_metric_errors"]
         and not detail_errors
         else "partial"
