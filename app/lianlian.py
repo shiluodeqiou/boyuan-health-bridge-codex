@@ -11,6 +11,8 @@ from typing import Any
 
 import httpx
 
+from app.network_retry import CONNECT_SECONDS, read_with_retry
+
 SKILL_URL = "https://lianlian.gzyunke.cn/api/v1/ai/skill"
 API_BASE_URL = "https://lianlian.gzyunke.cn"
 SKILL_VERSION = "1.29.0"
@@ -25,7 +27,7 @@ _TRAINING_RECORDS_HTTP_CLIENT: ContextVar[httpx.AsyncClient | None] = ContextVar
 async def training_records_http_session():
     """Reuse one HTTP connection pool across a complete paginated sync."""
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(30.0),
+        timeout=httpx.Timeout(30.0, connect=CONNECT_SECONDS),
         follow_redirects=False,
     ) as client:
         token = _TRAINING_RECORDS_HTTP_CLIENT.set(client)
@@ -65,8 +67,8 @@ async def get_skill_manifest() -> dict[str, Any]:
         "Accept": "application/json, text/plain, */*",
         "User-Agent": "BoyuanHealthBridge/1.0",
     }
-    async with httpx.AsyncClient(timeout=httpx.Timeout(25.0), follow_redirects=False) as client:
-        response = await client.get(SKILL_URL, headers=headers)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(25.0, connect=CONNECT_SECONDS), follow_redirects=False) as client:
+        response = await read_with_retry(client.get, SKILL_URL, headers=headers)
 
     if response.status_code == 401:
         raise RuntimeError("练练健身 API Token 无效或已过期，请在 Render 更新 LIANLIAN_API_TOKEN")
@@ -148,16 +150,18 @@ async def _get_training_records_request(
     }
     client = _TRAINING_RECORDS_HTTP_CLIENT.get()
     if client is not None:
-        return await client.get(
+        return await read_with_retry(
+            client.get,
             f"{API_BASE_URL}/api/v1/ai/training/records",
             headers=headers,
             params=params,
         )
     async with httpx.AsyncClient(
-        timeout=httpx.Timeout(30.0),
+        timeout=httpx.Timeout(30.0, connect=CONNECT_SECONDS),
         follow_redirects=False,
     ) as owned_client:
-        return await owned_client.get(
+        return await read_with_retry(
+            owned_client.get,
             f"{API_BASE_URL}/api/v1/ai/training/records",
             headers=headers,
             params=params,

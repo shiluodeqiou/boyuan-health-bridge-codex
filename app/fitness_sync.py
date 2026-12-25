@@ -4,9 +4,12 @@ import asyncio
 from datetime import datetime, timedelta
 from typing import Any
 
+from httpx import ConnectTimeout
+
 from app.fitness_db import CN_TZ, FitnessDatabase, DAILY_METRICS, daily_coverage, _record_time
 from app.health import HealthBridge
 from app.lianlian import get_training_records_page, training_records_http_session
+from app.network_retry import report_retries
 
 HEALTH_METRICS = (*DAILY_METRICS, "blood_pressure")
 
@@ -236,6 +239,7 @@ async def fetch_all_lianlian_records(
         )
 
 
+@report_retries
 async def sync_lianlian_to_database(
     database: FitnessDatabase,
     *,
@@ -289,6 +293,9 @@ async def _check_sports(bridge, full, today, days):
                     audit["cross_check"] = "passed"
                     break
                 audit["cross_check"] = "mismatch"
+            except ConnectTimeout:
+                audit["cross_check"] = "ConnectTimeout"
+                break
             except Exception as exc:
                 audit["cross_check"] = type(exc).__name__
         if audit["cross_check"] != "passed":
@@ -301,6 +308,7 @@ async def _check_sports(bridge, full, today, days):
     return full
 
 
+@report_retries
 async def sync_xiaomi_to_database(
     bridge: Any,
     database: FitnessDatabase,
@@ -318,11 +326,16 @@ async def sync_xiaomi_to_database(
         bridge.sport_records(query_date=today.isoformat(), days=days),
     )
 
+    timed_out = set()
+
     async def read_metric(metric: str) -> tuple[str, list[dict[str, Any]] | None]:
         try:
             result = await bridge.history(None, metric, today.isoformat(), days)
             rows = result.get("data", [])
             return metric, rows if isinstance(rows, list) else None
+        except ConnectTimeout:
+            timed_out.add(metric)
+            return metric, None
         except Exception:
             return metric, None
 
@@ -342,7 +355,7 @@ async def sync_xiaomi_to_database(
     gaps = coverage()["missing_history"]
     for metric in DAILY_METRICS:
         rows = health_metrics[metric]
-        if rows is None or metric in gaps:
+        if metric not in timed_out and (rows is None or metric in gaps):
             _, retry = await read_metric(metric)
             if retry is not None:
                 if rows is None:
@@ -399,6 +412,7 @@ async def sync_xiaomi_to_database(
             key: len(value) if isinstance(value, list) else None
             for key, value in health_metrics.items()
         },
+        "health_metric_timeouts": sorted(timed_out),
         "health_metric_errors": [
             key for key, value in health_metrics.items() if value is None
         ],
@@ -443,7 +457,11 @@ async def sync_unified_fitness_data(
         ("lianlian", lianlian_result),
     ):
         if isinstance(result, Exception):
-            errors[source] = f"{type(result).__name__}: {str(result)[:500]}"
+            errors[source] = (
+                "ConnectTimeout: 连接超时，自动重试两次后仍失败"
+                if isinstance(result, ConnectTimeout) and getattr(result, "retries_exhausted", False)
+                else f"{type(result).__name__}: {str(result)[:500]}"
+            )
             continue
         results[source] = result
         if source == "xiaomi" and result.get("status") != "success":

@@ -6,11 +6,13 @@ import os
 from datetime import date, datetime, timedelta, timezone
 from typing import Any, Literal
 
+import httpx
 from mi_fitness import AuthToken, MiHealthClient, XiaomiAuth
 from mi_fitness.client import data as _data
 from pydantic import BaseModel, ConfigDict, ValidationError
 
 from app.body_composition import get_body_composition_history as read_body_composition_history
+from app.network_retry import CONNECT_SECONDS, read_with_retry
 from app.sports import get_sport_detail as read_sport_detail
 from app.sports import get_sport_records as read_sport_records
 
@@ -276,6 +278,9 @@ class HealthBridge:
         auth = XiaomiAuth()
         auth.token = token
         self._client = MiHealthClient(auth)
+        http = getattr(self._client, "_http", None)
+        if isinstance(http, httpx.AsyncClient):
+            http.timeout = httpx.Timeout(**{**http.timeout.as_dict(), "connect": CONNECT_SECONDS})
         return self._client
 
     async def _get_relatives(self) -> list[Any]:
@@ -348,7 +353,7 @@ class HealthBridge:
                     )
                     return metric, composition["data"], None
                 method = getattr(client, method_names[metric])
-                rows = await method(member.relative_uid, selected_date, days=1)
+                rows = await read_with_retry(method, member.relative_uid, selected_date, days=1)
                 serialized = [
                     row.model_dump(mode="json") if hasattr(row, "model_dump") else row
                     for row in rows
@@ -446,7 +451,7 @@ class HealthBridge:
                 **composition,
             }
         method = getattr(client, method_names[metric])
-        rows = await method(member.relative_uid, parsed_date, days=days)
+        rows = await read_with_retry(method, member.relative_uid, parsed_date, days=days)
         return {
             "relative": member.model_dump(mode="json"),
             "metric": metric,

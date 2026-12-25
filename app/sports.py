@@ -13,6 +13,8 @@ import httpx
 from cryptography.hazmat.primitives import padding
 from cryptography.hazmat.primitives.ciphers import Cipher, algorithms, modes
 
+from app.network_retry import CONNECT_SECONDS, read_with_retry
+
 SPORT_RECORDS_PATH = "/app/v1/data/get_sport_records_by_time"
 FDS_URL_PATH = "/healthapp/service/gen_download_url"
 FDS_SIGN_PATH = "/service/gen_download_url"
@@ -146,7 +148,9 @@ async def _fetch_sport_rows(
     if audit is not None:
         audit.update(pagination_complete=False, pages_fetched=0)
     for page in range(MAX_PAGES):
-        payload = await client._request("POST", SPORT_RECORDS_PATH, params=request)
+        payload = await read_with_retry(
+            client._request, "POST", SPORT_RECORDS_PATH, params=request
+        )
         body = _unwrap_result(payload)
         if audit is not None:
             audit["pages_fetched"] = page + 1
@@ -284,7 +288,8 @@ async def _request_fds_entries(client: Any, sid: str, items: list[dict[str, Any]
             "GET", FDS_SIGN_PATH, token.ssecurity, {"did": sid, "items": items}
         )
         cookies = {"cUserId": token.c_user_id, "serviceToken": token.service_token}
-        response = await client._http.get(
+        response = await read_with_retry(
+            client._http.get,
             client.base_url.rstrip("/") + FDS_URL_PATH,
             params=nonce_params,
             cookies=cookies,
@@ -334,8 +339,8 @@ async def _download_fds(url: str) -> bytes:
         raise ValueError("FDS 下载链接格式不安全")
     if not (host.endswith(".fds.api.xiaomi.com") or host == "fds.api.xiaomi.com"):
         raise ValueError("FDS 下载链接主机不受信任")
-    async with httpx.AsyncClient(timeout=30.0, follow_redirects=False) as http:
-        response = await http.get(url)
+    async with httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=CONNECT_SECONDS), follow_redirects=False) as http:
+        response = await read_with_retry(http.get, url)
     if response.status_code != 200:
         raise RuntimeError(f"FDS 文件下载失败（HTTP {response.status_code}）")
     if len(response.content) > MAX_FDS_BYTES:

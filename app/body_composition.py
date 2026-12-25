@@ -6,6 +6,8 @@ from collections.abc import Callable
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Any
 
+from app.network_retry import read_with_retry
+
 FITNESS_DATA_PATH = "/app/v1/data/get_fitness_data_by_time"
 MAX_PAGES = 200
 XIAOMI_TIMEZONE = timezone(timedelta(hours=8))
@@ -322,7 +324,9 @@ async def _fetch_weight_rows(
     has_more = False
 
     for page in range(MAX_PAGES):
-        payload = await client._request("GET", FITNESS_DATA_PATH, params=request)
+        payload = await read_with_retry(
+            client._request, "GET", FITNESS_DATA_PATH, params=request
+        )
         if not isinstance(payload, dict):
             raise RuntimeError("小米体重接口返回格式异常")
         code = payload.get("code")
