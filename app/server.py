@@ -494,6 +494,64 @@ async def setup_status(request: Request):
     return _no_store(HTMLResponse(body))
 
 
+_site_jobs: set[asyncio.Task] = set()
+
+
+async def _run_site_sync(ticket: str) -> None:
+    """Only store bounded status labels, never upstream response bodies."""
+    statuses = {"xiaomi": "failed", "lianlian": "failed"}
+    try:
+        result = await asyncio.wait_for(
+            run_unified_fitness_sync(
+                health_bridge, fitness_database, days=30, include_sport_details=False
+            ),
+            timeout=240,
+        )
+        for source in statuses:
+            status = result.get("sources", {}).get(source, {}).get("status")
+            if status in ("success", "partial"):
+                statuses[source] = status
+    except asyncio.TimeoutError:
+        statuses = dict.fromkeys(statuses, "timeout")
+    except Exception:
+        # Source-specific errors normally appear in the unified result.
+        pass
+    finally:
+        async with fitness_database._connect() as conn:
+            await conn.execute(
+                """UPDATE tiji_live.manual_sync
+                   SET state='done', finished=now(), xiaomi=%s, lianlian=%s
+                   WHERE id=1 AND ticket=%s::uuid AND state='running'""",
+                (statuses["xiaomi"], statuses["lianlian"], ticket),
+            )
+
+
+async def start_site_sync(request: Request) -> JSONResponse:
+    # The private Site issues a one-use, short-lived ticket in the shared DB.
+    from uuid import UUID
+
+    auth = request.headers.get("authorization", "")
+    if not auth.startswith("Bearer "):
+        return JSONResponse({}, status_code=403)
+    try:
+        ticket = str(UUID(auth[7:]))
+    except ValueError:
+        return JSONResponse({}, status_code=403)
+    async with fitness_database._connect() as conn:
+        claim = await conn.execute(
+            """UPDATE tiji_live.manual_sync SET state='running'
+               WHERE id=1 AND ticket=%s::uuid AND state='queued'
+               AND started > now() - interval '2 minutes' RETURNING id""",
+            (ticket,),
+        )
+        if not await claim.fetchone():
+            return JSONResponse({}, status_code=403)
+    task = asyncio.create_task(_run_site_sync(ticket))
+    _site_jobs.add(task)
+    task.add_done_callback(_site_jobs.discard)
+    return JSONResponse({"accepted": True}, status_code=202)
+
+
 mcp_app = mcp.streamable_http_app(
     streamable_http_path="/mcp",
     stateless_http=True,
@@ -514,6 +572,7 @@ async def lifespan(_: Starlette):
 app = Starlette(
     routes=[
         Route("/", home, methods=["GET"]),
+        Route("/site/sync", start_site_sync, methods=["POST"]),
         Route("/health", health, methods=["GET"]),
         Route("/.well-known/oauth-authorization-server", oauth_metadata, methods=["GET"]),
         Route("/approve", approve_get, methods=["GET"]),
